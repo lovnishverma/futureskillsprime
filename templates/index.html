@@ -2904,9 +2904,9 @@
                     <div class="contact-subcard">
                         <h3>Key Personnel</h3>
                         <div class="contact-person-card">
-                            <div class="avatar" style="background:var(--primary)"><img src="https://raw.githubusercontent.com/nielitropar/computer-vision/refs/heads/main/assets/ED%20NIELIT%20ROPAR.jpg" alt="Deepak Wasan" onerror="this.style.display='none';this.parentElement.textContent='DW'"></div>
+                            <div class="avatar" style="background:var(--primary)"><img src="{{ url_for('static', filename='assets/img/dr_nitin_puri.webp') }}" alt="Dr. Nitin Puri" onerror="this.style.display='none';this.parentElement.textContent='NP'"></div>
                             <div>
-                                <h4>Deepak Wasan</h4>
+                                <h4>Dr. Nitin Puri</h4>
                                 <div class="role">Executive Director, NIELIT Chandigarh</div>
                                 <div class="email">dir-chandigarh@nielit.gov.in</div>
                             </div>
@@ -3000,15 +3000,15 @@
         // Using ui-avatars as fallback with styled initials; real photo paths are relative to your server
         const speakers = [
             {
-                name: "Sh. Deepak Wasan",
+                name: "Dr. Nitin Puri",
                 role: "Executive Director",
                 institution: "NIELIT Chandigarh",
                 topic: "AI & Machine Learning",
-                bio: "Sh. Deepak Wasan leads NIELIT Chandigarh with expertise in AI and IT skill development, driving national upskilling initiatives.",
-                initials: "DW",
+                bio: "Dr. Nitin Puri leads NIELIT Chandigarh with expertise in AI and IT skill development, driving national upskilling initiatives.",
+                initials: "NP",
                 color: "#1a4f8a",
-                // Try NIELIT staff page photo; falls back to styled avatar
-                photo: "https://raw.githubusercontent.com/nielitropar/computer-vision/refs/heads/main/assets/ED%20NIELIT%20ROPAR.jpg",
+                // Local static photo for Executive Director
+                photo: "{{ url_for('static', filename='assets/img/dr_nitin_puri.webp') }}",
                 socials: [
                     {type: "website", url: "https://www.nielit.gov.in/NielitMain/CDG"},
                     {type: "youtube", url: "https://www.youtube.com/@RPR.NIELIT"},
@@ -3058,6 +3058,19 @@
                     {type: "github", url: "https://github.com/lovnishverma"},
                     {type: "linkedin", url: "https://www.linkedin.com/in/lovnishverma"},
                     {type: "website", url: "https://www.lovnishverma.in/"}
+                ]
+            },
+            {
+                name: "Ms. Ravneet Kaur",
+                role: "IT/CS Faculty",
+                institution: "NIELIT Chandigarh",
+                topic: "Python, AI/ML & Data Science",
+                bio: "Ms. Ravneet Kaur is an IT/CS Faculty specialising in Python, AI/ML, and Data Science, delivering hands-on technical training.",
+                initials: "RK",
+                color: "#0e7490",
+                photo: "https://avatars.githubusercontent.com/u/108450302?v=4",
+                socials: [
+                    {type: "github", url: "https://github.com/ravneetkour"}
                 ]
             },
             {
@@ -3181,9 +3194,9 @@
         }
 
         function renderSpeakers() {
-            document.getElementById('speakersGrid').innerHTML = speakers.map(s => {
-                const photoId = `sp-photo-${s.initials}`;
-                const avatarId = `sp-avatar-${s.initials}`;
+            document.getElementById('speakersGrid').innerHTML = speakers.map((s, i) => {
+                const photoId = `sp-photo-${i}`;
+                const avatarId = `sp-avatar-${i}`;
                 
                 let socialsHtml = '';
                 if (s.socials && s.socials.length > 0) {
