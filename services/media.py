@@ -3,15 +3,41 @@ import urllib.request
 import tempfile
 import os
 from io import BytesIO
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from PIL import Image, ImageOps
 import cloudinary.uploader
 
-def fetch_image_as_jpeg(url, target_size=None):
-    if url.lower().endswith('.pdf'):
-        url = url[:-4] + '.jpg'
+def _normalize_image_url(url):
+    if url and url.lower().endswith('.pdf'):
+        return url[:-4] + '.jpg'
+    return url
 
-    req = urllib.request.urlopen(url)
-    img = Image.open(BytesIO(req.read()))
+def _download_bytes(url, timeout=10):
+    norm_url = _normalize_image_url(url)
+    with urllib.request.urlopen(norm_url, timeout=timeout) as resp:
+        return resp.read()
+
+def prefetch_images(urls, max_workers=8, timeout=10):
+    """Download unique image URLs concurrently into an in-memory dict {url: bytes}."""
+    unique_urls = {u for u in urls if u}
+    if not unique_urls:
+        return {}
+    cache = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_map = {executor.submit(_download_bytes, u, timeout): u for u in unique_urls}
+        for future in as_completed(future_map):
+            url = future_map[future]
+            try:
+                cache[url] = future.result()
+            except Exception as e:
+                logging.error(f"Failed to prefetch image {url}: {e}")
+    return cache
+
+def fetch_image_as_jpeg(url, target_size=None, timeout=10, raw_bytes=None):
+    if raw_bytes is None:
+        raw_bytes = _download_bytes(url, timeout=timeout)
+
+    img = Image.open(BytesIO(raw_bytes))
     if img.mode in ("RGBA", "P"):
         if img.mode == "RGBA":
             bg = Image.new("RGB", img.size, (255, 255, 255))

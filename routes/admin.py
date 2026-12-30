@@ -13,8 +13,10 @@ from docxcompose.composer import Composer
 import cloudinary
 import cloudinary.uploader
 
+import logging
 from models.database import get_db, get_config_col
-from services.document import generate_pdf, generate_docx, row_to_form_data, DOCX_TEMPLATE
+from services.document import generate_pdf, generate_docx, build_docx, row_to_form_data, DOCX_TEMPLATE
+from services.media import prefetch_images
 from services.zip_generator import trigger_background_zip
 from services.helpers import is_batch_active, fmt_course_dates, get_ist_now, get_ist_date
 
@@ -342,15 +344,34 @@ def admin_docx_all():
         flash("No submissions yet.", "warning")
         return redirect(url_for('admin.admin'))
 
-    master = None
+    # Prefetch all unique photo & signature URLs in parallel to avoid sequential network bottlenecks
+    image_urls = []
+    form_data_list = []
     for row in rows:
-        form_data = row_to_form_data(row)
-        docx_buf = generate_docx(form_data)
-        doc = Document(docx_buf)
-        if master is None:
-            master = Composer(doc)
-        else:
-            master.append(doc)
+        fd = row_to_form_data(row)
+        form_data_list.append((row, fd))
+        if fd.get("photo_url"):
+            image_urls.append(fd["photo_url"])
+        if fd.get("sign_url"):
+            image_urls.append(fd["sign_url"])
+    image_cache = prefetch_images(image_urls, max_workers=8, timeout=10)
+
+    master = None
+    for row, form_data in form_data_list:
+        try:
+            doc = build_docx(form_data, image_cache=image_cache)
+            if master is None:
+                master = Composer(doc)
+            else:
+                master.append(doc)
+        except Exception as e:
+            logging.error(f"Failed to merge DOCX for row {row.get('_id')}: {e}")
+
+    image_cache.clear()
+
+    if master is None:
+        flash("Failed to generate merged DOCX file.", "error")
+        return redirect(url_for('admin.admin'))
 
     out_buf = BytesIO()
     master.save(out_buf)

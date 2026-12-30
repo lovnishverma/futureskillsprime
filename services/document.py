@@ -1,6 +1,7 @@
 
 import os
 import re
+import zipfile
 import logging
 from io import BytesIO
 from datetime import datetime
@@ -17,6 +18,43 @@ from services.media import fetch_image_as_jpeg
 from models.database import get_config_col
 
 DOCX_TEMPLATE = Path('docxtemplates/GOT_Nomination_Form.docx')
+BOOTCAMP_DOCX_TEMPLATE = Path('docxtemplates/Bootcamp_Nomination_Form.docx')
+
+_STRIPPED_TEMPLATE_CACHE = {}
+
+def _get_template_bytes(template_path: Path) -> bytes:
+    """Return cached DOCX template bytes with bulky embedded fonts stripped."""
+    key = str(template_path)
+    if key in _STRIPPED_TEMPLATE_CACHE:
+        return _STRIPPED_TEMPLATE_CACHE[key]
+
+    out = BytesIO()
+    with zipfile.ZipFile(str(template_path), 'r') as zin:
+        has_embedded_fonts = any(n.startswith('word/fonts/') for n in zin.namelist())
+        if not has_embedded_fonts:
+            data = template_path.read_bytes()
+            _STRIPPED_TEMPLATE_CACHE[key] = data
+            return data
+
+        with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                if item.filename.startswith('word/fonts/'):
+                    continue
+                data = zin.read(item.filename)
+                if item.filename == 'word/fontTable.xml':
+                    data = re.sub(rb'<w:embed[^>]*/>', b'', data)
+                elif item.filename == 'word/_rels/fontTable.xml.rels':
+                    data = re.sub(rb'<Relationship[^>]*fonts/[^>]*/>', b'', data)
+                elif item.filename == 'word/settings.xml':
+                    data = re.sub(rb'<w:embedTrueTypeFonts\s*/>', b'', data)
+                elif item.filename == '[Content_Types].xml':
+                    data = re.sub(rb'<Override[^>]*fonts/[^>]*/>', b'', data)
+                    data = re.sub(rb'<Default[^>]*Extension="odttf"[^>]*/>', b'', data)
+                zout.writestr(item, data)
+
+    result = out.getvalue()
+    _STRIPPED_TEMPLATE_CACHE[key] = result
+    return result
 
 def row_to_form_data(row):
     """Map DB row to the placeholder dict used by DOCX/PDF generation."""
@@ -135,10 +173,21 @@ def _replace_in_para(para, replacements):
                     r.text = ""
 
 
-def generate_docx(form_data: dict) -> BytesIO:
-    """Fill the DOCX template and return as BytesIO. Inserts photo into Photo cell."""
-    template_path = Path("docxtemplates/Bootcamp_Nomination_Form.docx") if form_data.get("Level") == "Bootcamp" else DOCX_TEMPLATE
-    doc = Document(str(template_path))
+def build_docx(form_data: dict, image_cache: dict = None) -> Document:
+    """Fill the DOCX template and return the python-docx Document object."""
+    template_path = BOOTCAMP_DOCX_TEMPLATE if form_data.get("Level") == "Bootcamp" else DOCX_TEMPLATE
+    doc = Document(BytesIO(_get_template_bytes(template_path)))
+
+    def get_img_path(url, target_size):
+        raw_bytes = image_cache.get(url) if image_cache else None
+        return fetch_image_as_jpeg(url, target_size=target_size, raw_bytes=raw_bytes)
+
+    def _safe_remove(path):
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
     
     # Squeeze margins slightly to guarantee everything fits after inserting logo
     from docx.shared import Inches
@@ -177,33 +226,36 @@ def generate_docx(form_data: dict) -> BytesIO:
         if "{Photo}" in cell_text or "<<Photo>>" in cell_text or cell_text == "Photo":
             para.text = ""
             if form_data.get("photo_url"):
+                img_path = None
                 try:
-                    img_path = fetch_image_as_jpeg(form_data["photo_url"], target_size=(400, 400))
+                    img_path = get_img_path(form_data["photo_url"], target_size=(400, 400))
                     add_constrained_picture(para.add_run(), img_path, 1.1, 1.3)
-                    os.remove(img_path)
                 except Exception as e:
                     logging.error(f"Failed to add photo to docx para: {e}")
                     para.text = "Photo"
+                finally:
+                    _safe_remove(img_path)
             else:
                 para.text = "Photo"
             continue
         elif "{Signature}" in cell_text or "<<Signature>>" in cell_text or cell_text == "Signature":
             para.text = ""
             if form_data.get("sign_url"):
+                img_path = None
                 try:
-                    img_path = fetch_image_as_jpeg(form_data["sign_url"], target_size=(600, 200))
+                    img_path = get_img_path(form_data["sign_url"], target_size=(600, 200))
                     add_constrained_picture(para.add_run(), img_path, 1.5, 0.5)
-                    os.remove(img_path)
                 except Exception as e:
                     logging.error(f"Failed to add sign to docx para: {e}")
                     para.text = "[Please Sign Here]"
+                finally:
+                    _safe_remove(img_path)
             else:
                 para.text = "[Please Sign Here]"
             continue
         
     photo_added = False
     sign_added = False
-    import re
 
     # Wiping cells that contain 'Photo' ensures we delete any margin-heavy Text Boxes and insert the image natively
     for table in doc.tables:
@@ -212,16 +264,18 @@ def generate_docx(form_data: dict) -> BytesIO:
                 if not photo_added and re.search(r'>\s*\{?Photo\}?\s*<', cell._element.xml, re.IGNORECASE):
                     cell.text = "" 
                     if form_data.get("photo_url"):
+                        img_path = None
                         try:
-                            img_path = fetch_image_as_jpeg(form_data["photo_url"], target_size=(250, 250))
+                            img_path = get_img_path(form_data["photo_url"], target_size=(250, 250))
                             if not cell.paragraphs:
                                 cell.add_paragraph()
                             p = cell.paragraphs[0]
                             p.alignment = 1
                             add_constrained_picture(p.add_run(), img_path, 1.0, 1.2)
-                            os.remove(img_path)
                         except Exception as e:
                             logging.error(f"Photo error: {e}")
+                        finally:
+                            _safe_remove(img_path)
                     photo_added = True
 
     def process_paragraph(para):
@@ -232,38 +286,44 @@ def generate_docx(form_data: dict) -> BytesIO:
         if not photo_added and ("{Photo}" in ptxt or "<<Photo>>" in ptxt or ptxt == "Photo"):
             para.text = ""
             if form_data.get("photo_url"):
+                img_path = None
                 try:
-                    img_path = fetch_image_as_jpeg(form_data["photo_url"], target_size=(250, 250))
+                    img_path = get_img_path(form_data["photo_url"], target_size=(250, 250))
                     add_constrained_picture(para.add_run(), img_path, 1.0, 1.2)
-                    os.remove(img_path)
                 except Exception as e:
                     logging.error(f"Photo error: {e}")
+                finally:
+                    _safe_remove(img_path)
             photo_added = True
             
         elif not sign_added and ("{Signature}" in ptxt or "<<Signature>>" in ptxt or ptxt == "Signature"):
             para.text = ""
             if form_data.get("sign_url"):
+                img_path = None
                 try:
-                    img_path = fetch_image_as_jpeg(form_data["sign_url"], target_size=(300, 100))
+                    img_path = get_img_path(form_data["sign_url"], target_size=(300, 100))
                     add_constrained_picture(para.add_run(), img_path, 1.5, 0.5)
-                    os.remove(img_path)
                 except Exception as e:
                     logging.error(f"Sign error: {e}")
+                finally:
+                    _safe_remove(img_path)
             sign_added = True
 
         elif not sign_added and ("Signature of the Official" in ptxt or "Applicant Signature" in ptxt):
             if form_data.get("sign_url"):
+                img_path = None
                 try:
                     from docx.shared import Pt
-                    img_path = fetch_image_as_jpeg(form_data["sign_url"], target_size=(300, 100))
+                    img_path = get_img_path(form_data["sign_url"], target_size=(300, 100))
                     new_para = para.insert_paragraph_before("")
                     new_para.alignment = 2 # Right align
                     new_para.paragraph_format.space_after = Pt(0)
                     new_para.paragraph_format.space_before = Pt(0)
                     add_constrained_picture(new_para.add_run(), img_path, 1.5, 0.5)
-                    os.remove(img_path)
                 except Exception as e:
                     logging.error(f"Sign error: {e}")
+                finally:
+                    _safe_remove(img_path)
             sign_added = True
 
         # Handle formatting hacks
@@ -305,20 +365,32 @@ def generate_docx(form_data: dict) -> BytesIO:
         doc.add_paragraph()
         table = doc.add_table(rows=1, cols=3)
         if needs_photo_fallback:
+            img_path = None
             try:
-                img_path = fetch_image_as_jpeg(form_data["photo_url"], target_size=(400, 400))
+                img_path = get_img_path(form_data["photo_url"], target_size=(400, 400))
                 add_constrained_picture(table.cell(0, 0).paragraphs[0].add_run(), img_path, 1.1, 1.3)
-                os.remove(img_path)
-            except: pass
+            except Exception:
+                pass
+            finally:
+                _safe_remove(img_path)
         if needs_sign_fallback:
+            img_path = None
             try:
-                img_path = fetch_image_as_jpeg(form_data["sign_url"], target_size=(600, 200))
+                img_path = get_img_path(form_data["sign_url"], target_size=(600, 200))
                 p = table.cell(0, 2).paragraphs[0]
                 p.alignment = 1
                 add_constrained_picture(p.add_run(), img_path, 1.5, 0.5)
-                os.remove(img_path)
-            except: pass
+            except Exception:
+                pass
+            finally:
+                _safe_remove(img_path)
 
+    return doc
+
+
+def generate_docx(form_data: dict) -> BytesIO:
+    """Fill the DOCX template and return as BytesIO. Inserts photo into Photo cell."""
+    doc = build_docx(form_data)
     buf = BytesIO()
     doc.save(buf)
     buf.seek(0)
