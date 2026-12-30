@@ -7,24 +7,45 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from PIL import Image, ImageOps
 import cloudinary.uploader
 
-def _normalize_image_url(url):
-    if url and url.lower().endswith('.pdf'):
-        return url[:-4] + '.jpg'
+def _normalize_image_url(url, target_size=None):
+    if not url:
+        return url
+    if url.lower().endswith('.pdf'):
+        url = url[:-4] + '.jpg'
+    # Ask Cloudinary to resize/compress server-side so we never pull 5-10 MB phone photos into RAM
+    if 'res.cloudinary.com/' in url and '/upload/' in url and target_size:
+        w, h = target_size
+        transform = f"w_{w},h_{h},c_limit,q_75,f_jpg"
+        prefix, rest = url.split('/upload/', 1)
+        if not rest.startswith(('w_', 'c_', 'q_', 'f_')):
+            url = f"{prefix}/upload/{transform}/{rest}"
     return url
 
-def _download_bytes(url, timeout=10):
-    norm_url = _normalize_image_url(url)
+def _download_bytes(url, timeout=10, target_size=None):
+    norm_url = _normalize_image_url(url, target_size=target_size)
     with urllib.request.urlopen(norm_url, timeout=timeout) as resp:
         return resp.read()
 
-def prefetch_images(urls, max_workers=8, timeout=10):
-    """Download unique image URLs concurrently into an in-memory dict {url: bytes}."""
-    unique_urls = {u for u in urls if u}
-    if not unique_urls:
+def prefetch_images(url_targets, max_workers=6, timeout=10):
+    """Download unique image URLs concurrently into an in-memory dict {url: bytes}.
+    Accepts either an iterable of urls or (url, target_size) tuples.
+    """
+    unique = {}
+    for item in url_targets:
+        if isinstance(item, tuple):
+            url, target_size = item
+        else:
+            url, target_size = item, (400, 400)
+        if url and url not in unique:
+            unique[url] = target_size
+    if not unique:
         return {}
     cache = {}
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_map = {executor.submit(_download_bytes, u, timeout): u for u in unique_urls}
+        future_map = {
+            executor.submit(_download_bytes, u, timeout, sz): u
+            for u, sz in unique.items()
+        }
         for future in as_completed(future_map):
             url = future_map[future]
             try:
@@ -35,7 +56,7 @@ def prefetch_images(urls, max_workers=8, timeout=10):
 
 def fetch_image_as_jpeg(url, target_size=None, timeout=10, raw_bytes=None):
     if raw_bytes is None:
-        raw_bytes = _download_bytes(url, timeout=timeout)
+        raw_bytes = _download_bytes(url, timeout=timeout, target_size=target_size)
 
     img = Image.open(BytesIO(raw_bytes))
     if img.mode in ("RGBA", "P"):

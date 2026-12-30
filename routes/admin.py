@@ -344,41 +344,56 @@ def admin_docx_all():
         flash("No submissions yet.", "warning")
         return redirect(url_for('admin.admin'))
 
-    # Prefetch all unique photo & signature URLs in parallel to avoid sequential network bottlenecks
-    image_urls = []
-    form_data_list = []
-    for row in rows:
-        fd = row_to_form_data(row)
-        form_data_list.append((row, fd))
-        if fd.get("photo_url"):
-            image_urls.append(fd["photo_url"])
-        if fd.get("sign_url"):
-            image_urls.append(fd["sign_url"])
-    image_cache = prefetch_images(image_urls, max_workers=8, timeout=10)
-
+    import gc
     master = None
-    for row, form_data in form_data_list:
-        try:
-            doc = build_docx(form_data, image_cache=image_cache)
-            if master is None:
-                master = Composer(doc)
-            else:
-                master.append(doc)
-        except Exception as e:
-            logging.error(f"Failed to merge DOCX for row {row.get('_id')}: {e}")
+    chunk_size = 10
+    form_data_list = [(row, row_to_form_data(row)) for row in rows]
 
-    image_cache.clear()
+    try:
+        for i in range(0, len(form_data_list), chunk_size):
+            chunk = form_data_list[i:i + chunk_size]
+            url_targets = []
+            for _, fd in chunk:
+                if fd.get("photo_url"):
+                    url_targets.append((fd["photo_url"], (250, 250)))
+                if fd.get("sign_url"):
+                    url_targets.append((fd["sign_url"], (300, 100)))
+            image_cache = prefetch_images(url_targets, max_workers=6, timeout=10)
 
-    if master is None:
-        flash("Failed to generate merged DOCX file.", "error")
+            for row, form_data in chunk:
+                try:
+                    doc = build_docx(form_data, image_cache=image_cache)
+                    if master is None:
+                        master = Composer(doc)
+                    else:
+                        master.append(doc)
+                except Exception as e:
+                    logging.exception(f"Failed to merge DOCX for row {row.get('_id')}: {e}")
+
+            image_cache.clear()
+            del image_cache
+            gc.collect()
+
+        if master is None:
+            flash("Failed to generate merged DOCX file.", "error")
+            return redirect(url_for('admin.admin'))
+
+        out_buf = BytesIO()
+        master.save(out_buf)
+        del master
+        gc.collect()
+        out_buf.seek(0)
+        ts = get_ist_now().strftime("%Y-%m-%d_%H-%M")
+        return send_file(
+            out_buf,
+            mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            as_attachment=True,
+            download_name=f"All_Nominations_{ts}.docx",
+        )
+    except Exception as e:
+        logging.exception(f"Error generating merged DOCX: {e}")
+        flash(f"Failed to generate merged DOCX: {e}", "error")
         return redirect(url_for('admin.admin'))
-
-    out_buf = BytesIO()
-    master.save(out_buf)
-    out_buf.seek(0)
-    ts = get_ist_now().strftime("%Y-%m-%d_%H-%M")
-    return send_file(out_buf, mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document", as_attachment=True,
-                     download_name=f"All_Nominations_{ts}.docx")
 
 
 @admin_bp.route("/admin/delete_all", methods=["POST"])
