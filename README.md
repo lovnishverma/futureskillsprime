@@ -30,7 +30,8 @@ A complete web-based nomination and registration portal developed for the **Futu
   - Export all data to a CSV file.
   - **Download All PDFs (ZIP)**: Generates and packages every individual PDF submission into a downloadable `.zip` archive.
   - **Download All DOCXs (ZIP)**: Generates and packages every editable DOCX submission into a downloadable `.zip` archive.
-  - Generate a bulk all-in-one merged PDF containing all submitted nominations.
+  - **Merged Filtered PDF & Async Merged Filtered DOCX**: Generate a single merged PDF or merged DOCX for any filtered batch. Large merged DOCX exports run in a background thread with a live progress bar (`/admin/docx/status/<job_id>`) and automatic download (`/admin/docx/download/<job_id>`), preventing Gunicorn 30s timeouts and out-of-memory errors.
+  - **Fast, Low-Memory Document Pipeline**: Strips and caches bulky embedded fonts from the GOT Word template in memory (4.78 MB → ~29.5 KB) and fetches images in chunked parallel batches using Cloudinary server-side resizing.
   - Safely **Delete All Nominations** with strict confirmation locks, or delete individual entries.
 
 ## Tech Stack
@@ -38,7 +39,7 @@ A complete web-based nomination and registration portal developed for the **Futu
 - **Backend**: Python, Flask, `requests` (for HTTP API interactions)
 - **Database**: MongoDB (via `pymongo`)
 - **Cloud Storage**: Cloudinary (for secure storage of photos and signatures)
-- **Document Processing**: `python-docx` (for Word documents), `reportlab` & `pypdf` (for PDF generation), `zipfile` (for bulk archives)
+- **Document Processing**: `python-docx` & `docxcompose` (for Word document generation and merging), `reportlab` & `pypdf` (for PDF generation), `zipfile` (for bulk archives)
 - **Image Processing**: `Pillow` (PIL) for intelligent aspect-ratio constraint resizing
 - **Frontend**: HTML5, Vanilla JavaScript, CSS3 (Custom responsive design with modern styling), jQuery + DataTables (Admin Panel), `signature_pad` (Digital Signature Capture)
 
@@ -47,18 +48,32 @@ A complete web-based nomination and registration portal developed for the **Futu
 ```text
 .
 ├── .env                        # Environment variables (Create this file locally)
-├── app.py                      # Main Flask application and routes
+├── app.py                      # Main Flask application entry point
 ├── requirements.txt            # Python dependencies for deployment
-├── docxtemplates/              
+├── docxtemplates/
 │   ├── GOT_Nomination_Form.docx      # Base Word template for GOT documents
 │   └── Bootcamp_Nomination_Form.docx # Base Word template for Bootcamp documents
-├── static/                     # Static assets (CSS, images)
+├── models/
+│   └── database.py             # MongoDB client and collections (nielit_db)
+├── routes/
+│   ├── public.py               # Public routes (landing, form, search, downloads)
+│   └── admin.py                # Admin dashboard, exports, and async merged DOCX job
+├── services/
+│   ├── document.py             # DOCX (with font-stripped template cache) & PDF generation
+│   ├── media.py                # Cloudinary upload & resized parallel image prefetching
+│   ├── email_service.py        # Google Apps Script email notifications
+│   ├── helpers.py              # IST timezone, date formatting, and batch helpers
+│   └── zip_generator.py        # Background PDF/DOCX ZIP archive generator
+├── static/                     # Static assets (CSS, images, logos, exports)
 ├── templates/
-│   ├── index.html              # Main landing page and nomination form
+│   ├── index.html              # Main landing page, speakers, key personnel, and form
 │   ├── success.html            # Success page with PDF/DOCX download links
 │   ├── search.html             # Multi-record search dashboard for applicants
 │   ├── admin_login.html        # Admin authentication page
-│   └── admin.html              # Admin dashboard with DataTables
+│   ├── admin.html              # Admin dashboard
+│   ├── admin_dates.html        # Batch schedule management
+│   ├── admin_edit_batch.html   # Reassign participant batch
+│   └── 404.html                # Custom 404 page
 └── README.md                   # Project documentation
 ```
 
@@ -131,5 +146,5 @@ Click **Deploy**. Render will automatically build your environment, install the 
 
 ## License
 
-&copy; 2026 NIELIT Chandigarh / Ropar &mdash; FutureSkills PRIME. All rights reserved. 
+&copy; 2027 NIELIT Chandigarh &mdash; FutureSkills PRIME. All rights reserved. 
 An Initiative by Ministry of Electronics and Information Technology (MeitY), Government of India.
