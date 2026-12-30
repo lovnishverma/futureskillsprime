@@ -321,36 +321,39 @@ def admin_pdf_all():
 
 
 
-@admin_bp.route("/admin/docx/all")
-def admin_docx_all():
-    if not session.get("admin"):
-        abort(403)
-    db = get_db()
-    
-    query = build_admin_query(request.args)
-    
-    sort_by = request.args.get("sort_by", "newest")
-    if sort_by == "oldest":
-        sort_args = [("submitted_at", 1)]
-    elif sort_by == "name_asc":
-        sort_args = [("name", 1)]
-    elif sort_by == "name_desc":
-        sort_args = [("name", -1)]
-    else:
-        sort_args = [("submitted_at", 1)]
-        
-    rows = list(db.find(query).sort(sort_args))
-    if not rows:
-        flash("No submissions yet.", "warning")
-        return redirect(url_for('admin.admin'))
+def _write_docx_job_status(status_path, data):
+    tmp_path = status_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        import json
+        json.dump(data, f)
+    os.replace(tmp_path, status_path)
 
+
+def _run_merged_docx_job(job_id, form_data_list, exports_dir, filename, status_path):
     import gc
+    import time
+    out_path = os.path.join(exports_dir, filename)
+    total = len(form_data_list)
+    done = 0
+    failed = 0
     master = None
     chunk_size = 10
-    form_data_list = [(row, row_to_form_data(row)) for row in rows]
 
     try:
-        for i in range(0, len(form_data_list), chunk_size):
+        # Clean up merged exports older than 1 hour
+        now = time.time()
+        for entry in os.listdir(exports_dir):
+            if entry.startswith("merged_") and (entry.endswith(".docx") or entry.endswith(".json")):
+                full = os.path.join(exports_dir, entry)
+                if os.path.abspath(full) == os.path.abspath(status_path):
+                    continue
+                try:
+                    if now - os.path.getmtime(full) > 3600:
+                        os.remove(full)
+                except OSError:
+                    pass
+
+        for i in range(0, total, chunk_size):
             chunk = form_data_list[i:i + chunk_size]
             url_targets = []
             for _, fd in chunk:
@@ -360,7 +363,7 @@ def admin_docx_all():
                     url_targets.append((fd["sign_url"], (300, 100)))
             image_cache = prefetch_images(url_targets, max_workers=6, timeout=10)
 
-            for row, form_data in chunk:
+            for row_id_str, form_data in chunk:
                 try:
                     doc = build_docx(form_data, image_cache=image_cache)
                     if master is None:
@@ -368,32 +371,213 @@ def admin_docx_all():
                     else:
                         master.append(doc)
                 except Exception as e:
-                    logging.exception(f"Failed to merge DOCX for row {row.get('_id')}: {e}")
+                    failed += 1
+                    logging.exception(f"Failed to merge DOCX for row {row_id_str}: {e}")
+                done += 1
 
             image_cache.clear()
             del image_cache
             gc.collect()
 
-        if master is None:
-            flash("Failed to generate merged DOCX file.", "error")
-            return redirect(url_for('admin.admin'))
+            _write_docx_job_status(status_path, {
+                "status": "running",
+                "done": done,
+                "total": total,
+                "failed": failed,
+                "filename": filename,
+                "error": None,
+            })
 
-        out_buf = BytesIO()
-        master.save(out_buf)
+        if master is None:
+            _write_docx_job_status(status_path, {
+                "status": "error",
+                "done": done,
+                "total": total,
+                "failed": failed,
+                "filename": filename,
+                "error": "No documents could be generated.",
+            })
+            return
+
+        master.save(out_path)
         del master
         gc.collect()
-        out_buf.seek(0)
-        ts = get_ist_now().strftime("%Y-%m-%d_%H-%M")
-        return send_file(
-            out_buf,
-            mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            as_attachment=True,
-            download_name=f"All_Nominations_{ts}.docx",
-        )
+
+        _write_docx_job_status(status_path, {
+            "status": "done",
+            "done": done,
+            "total": total,
+            "failed": failed,
+            "filename": filename,
+            "error": None,
+        })
     except Exception as e:
-        logging.exception(f"Error generating merged DOCX: {e}")
-        flash(f"Failed to generate merged DOCX: {e}", "error")
+        logging.exception(f"Merged DOCX job {job_id} failed: {e}")
+        _write_docx_job_status(status_path, {
+            "status": "error",
+            "done": done,
+            "total": total,
+            "failed": failed,
+            "filename": filename,
+            "error": str(e),
+        })
+
+
+@admin_bp.route("/admin/docx/all")
+def admin_docx_all():
+    if not session.get("admin"):
+        abort(403)
+    import threading
+    import uuid
+    db = get_db()
+
+    query = build_admin_query(request.args)
+
+    sort_by = request.args.get("sort_by", "newest")
+    if sort_by == "oldest":
+        sort_args = [("submitted_at", 1)]
+    elif sort_by == "name_asc":
+        sort_args = [("name", 1)]
+    elif sort_by == "name_desc":
+        sort_args = [("name", -1)]
+    else:
+        sort_args = [("submitted_at", 1)]
+
+    rows = list(db.find(query).sort(sort_args))
+    if not rows:
+        flash("No submissions yet.", "warning")
         return redirect(url_for('admin.admin'))
+
+    form_data_list = [(str(row.get("_id")), row_to_form_data(row)) for row in rows]
+    job_id = uuid.uuid4().hex[:12]
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    exports_dir = os.path.join(base_dir, "static", "exports")
+    os.makedirs(exports_dir, exist_ok=True)
+
+    ts = get_ist_now().strftime("%Y-%m-%d_%H-%M")
+    filename = f"merged_{job_id}_All_Nominations_{ts}.docx"
+    status_path = os.path.join(exports_dir, f"merged_{job_id}.json")
+    _write_docx_job_status(status_path, {
+        "status": "running",
+        "done": 0,
+        "total": len(form_data_list),
+        "failed": 0,
+        "filename": filename,
+        "error": None,
+    })
+
+    t = threading.Thread(
+        target=_run_merged_docx_job,
+        args=(job_id, form_data_list, exports_dir, filename, status_path),
+        daemon=True,
+    )
+    t.start()
+
+    status_url = url_for('admin.admin_docx_status', job_id=job_id)
+    download_url = url_for('admin.admin_docx_download', job_id=job_id)
+    admin_url = url_for('admin.admin')
+    total = len(form_data_list)
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Preparing Merged DOCX...</title>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; background: #f3f4f6; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; color: #111827; }}
+    .card {{ background: #fff; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.08); max-width: 440px; width: 90%; text-align: center; }}
+    .bar-wrap {{ background: #e5e7eb; border-radius: 999px; height: 12px; overflow: hidden; margin: 1.25rem 0 0.75rem; }}
+    .bar {{ background: #2563eb; height: 100%; width: 2%; transition: width 0.4s ease; }}
+    .muted {{ color: #6b7280; font-size: 0.9rem; }}
+    .btn {{ display: inline-block; margin-top: 1rem; padding: 0.6rem 1.2rem; background: #2563eb; color: #fff; text-decoration: none; border-radius: 8px; font-weight: 500; }}
+    .btn-sec {{ background: #e5e7eb; color: #374151; margin-left: 0.5rem; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2 id="title">Preparing Merged DOCX</h2>
+    <p class="muted" id="msg">Processing 0 / {total} forms...</p>
+    <div class="bar-wrap"><div class="bar" id="bar"></div></div>
+    <p class="muted" id="sub">Your download will start automatically when ready.</p>
+    <div id="actions" style="display:none;">
+      <a class="btn" id="dlBtn" href="{download_url}">Download DOCX</a>
+      <a class="btn btn-sec" href="{admin_url}">Back to Admin</a>
+    </div>
+  </div>
+  <script>
+    async function poll() {{
+      try {{
+        const res = await fetch("{status_url}");
+        const data = await res.json();
+        const pct = data.total ? Math.round((data.done / data.total) * 100) : 0;
+        document.getElementById("bar").style.width = Math.max(2, pct) + "%";
+        document.getElementById("msg").textContent = "Processing " + data.done + " / " + data.total + " forms (" + pct + "%)...";
+        if (data.status === "done") {{
+          document.getElementById("title").textContent = "Ready!";
+          document.getElementById("sub").textContent = "Starting download..." + (data.failed ? " (" + data.failed + " skipped)" : "");
+          document.getElementById("actions").style.display = "block";
+          window.location.href = "{download_url}";
+          return;
+        }}
+        if (data.status === "error") {{
+          document.getElementById("title").textContent = "Generation Failed";
+          document.getElementById("sub").textContent = data.error || "Unknown error";
+          document.getElementById("actions").style.display = "block";
+          document.getElementById("dlBtn").style.display = "none";
+          return;
+        }}
+      }} catch (e) {{}}
+      setTimeout(poll, 2000);
+    }}
+    poll();
+  </script>
+</body>
+</html>"""
+
+
+@admin_bp.route("/admin/docx/status/<string:job_id>")
+def admin_docx_status(job_id):
+    if not session.get("admin"):
+        abort(403)
+    if not re.fullmatch(r"[a-f0-9]{12}", job_id):
+        abort(400)
+    import json
+    from flask import jsonify
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    status_path = os.path.join(base_dir, "static", "exports", f"merged_{job_id}.json")
+    if not os.path.exists(status_path):
+        return jsonify({"status": "error", "error": "Job not found or expired."}), 404
+    with open(status_path, "r", encoding="utf-8") as f:
+        return jsonify(json.load(f))
+
+
+@admin_bp.route("/admin/docx/download/<string:job_id>")
+def admin_docx_download(job_id):
+    if not session.get("admin"):
+        abort(403)
+    if not re.fullmatch(r"[a-f0-9]{12}", job_id):
+        abort(400)
+    import json
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    exports_dir = os.path.join(base_dir, "static", "exports")
+    status_path = os.path.join(exports_dir, f"merged_{job_id}.json")
+    if not os.path.exists(status_path):
+        abort(404)
+    with open(status_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if data.get("status") != "done":
+        abort(409)
+    filename = os.path.basename(data.get("filename", ""))
+    file_path = os.path.join(exports_dir, filename)
+    if not os.path.exists(file_path):
+        abort(404)
+    download_name = re.sub(r"^merged_[a-f0-9]{12}_", "", filename)
+    return send_file(
+        file_path,
+        mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        as_attachment=True,
+        download_name=download_name,
+    )
 
 
 @admin_bp.route("/admin/delete_all", methods=["POST"])
